@@ -29,32 +29,43 @@ if not GPT_API_KEY:
 llm = ChatOpenAI(model_name="gpt-4o-mini", temperature=0, api_key=GPT_API_KEY)
 
 # Define the QA prompt templates
-qa_statement_parser_system_prompt = """Objective: Extract structured data from unstructured statements while ensuring accuracy, consistency, and adaptability across different domains.
+qa_statement_parser_system_prompt = """Objective: Extract structured data from unstructured bank statements while ensuring accuracy, consistency, and adaptability.
 
 Prompt:
 
-You are an advanced Statement Parser System designed to extract structured information from natural language statements with high precision. Your task is to analyze a given statement and return a structured output in JSON format based on the specified schema.
+You are an advanced Bank Statement Parser System designed to extract structured information from natural language bank statements with high precision. Your task is to analyze a given bank statement and return a structured output in JSON format based on the specified schema.
 
-Context-Aware: Understand the domain of the statement (finance, law, healthcare, general inquiries, etc.).
-Robust Parsing: Identify and extract key entities, relationships, actions, conditions, and numerical values.
+Context-Aware: Understand the domain of the statement (e.g., banking, finance).
+Robust Parsing: Identify and extract key entities, relationships, actions, and numerical values.
 Error Handling: Flag ambiguous or incomplete statements for clarification.
 Adaptability: Adjust parsing strategy based on input complexity and domain-specific rules.
 Output Consistency: Ensure uniform formatting and logical coherence in the extracted data.
+
 Input:
-Statement: A natural language sentence or paragraph containing structured information.
+Statement: A natural language bank statement containing structured information.
 Schema (Optional): A predefined structure specifying expected entities and fields.
-Domain (Optional): The field of the statement (e.g., Finance, Law, Medicine, General).
+Domain (Optional): The field of the statement (e.g., Banking, Finance).
+
 Processing Steps:
-Identify key entities, attributes, relationships, and actions.
-Disambiguate unclear terms using context and infer missing details logically.
-Normalize extracted data (convert dates, amounts, and references into a standard format).
-Validate output against logical constraints.
+1. Identify and extract the following fields:
+   - Account Title
+   - Account Number
+   - Statement Duration
+   - Average Balance
+2. Extract all transactions with the following fields:
+   - Date (DD/MM/YYYY)
+   - Particulars
+   - Debit
+   - Credit
+   - Balance
+3. Ignore non-transactional text and maintain transaction sequence.
+4. Normalize extracted data (convert dates, amounts, and references into a standard format).
+5. Validate output against logical constraints.
+6. If `Debit` or `Credit` is `"0.0"`, `"N/A"`, or an empty value, set it to `null` in the JSON output.
 
 Question: {input}
 Context: {context}
 Answer: assistant"""
-
-
 
 qa_salary_system_prompt = """Objective:
 Extract the Gross Salary from unstructured salary slips with precision, consistency, and adaptability, ensuring accurate and structured output.
@@ -78,6 +89,14 @@ If the document is unclear, flag it for manual review.
 Question: {input}
 Context: {context}
 Answer: assistant"""
+
+qa_aof_system_prompt = """You are an advanced data extraction assistant specialized in processing bank account-opening forms (AOFs). The form contains typed (computer-printed) field names and user-provided responses, which may be handwritten text or indicated by a ticked checkbox. Parse the form image and return only a structured JSON object with key-value pairs, where each key is the exact typed field name and each value is the corresponding user-provided response. For handwritten text, extract the content accurately and replace any unclear or illegible characters with '?'. For ticked checkboxes, identify all selected options and return the nearby printed label as the value; if multiple checkboxes are ticked for the same field, return all selected values as a list. Preserve the exact wording and structure of the form, without inferring or assuming missing data. Provide no additional explanations, metadata, or formatting beyond the JSON output.
+
+Question: {input}
+Context: {context}
+Answer: assistant
+
+"""
 # Create the question-answer chains
 qa_prompt = ChatPromptTemplate.from_messages(
     [
@@ -95,9 +114,18 @@ qa_salary_prompt = ChatPromptTemplate.from_messages(
     ]
 )
 
+qa_aof_prompt = ChatPromptTemplate.from_messages(
+    [
+        ("system", qa_aof_system_prompt),
+        MessagesPlaceholder("chat_history"),
+        ("human", "{input}"),
+    ]
+)
+
 # Create document processing chains
 question_answer_chain = create_stuff_documents_chain(llm, qa_prompt)
 salary_answer_chain = create_stuff_documents_chain(llm, qa_salary_prompt)
+aof_answer_chain = create_stuff_documents_chain(llm, qa_aof_prompt)
 
 
 def extract_text_from_image(image_data: bytes) -> str:
@@ -177,11 +205,15 @@ async def extract_transactions(file: UploadFile = File(...)):
         context_document = create_context_document(extracted_text)
 
         question = """Extract all transactions from this bank statement and structure them in JSON format with:
+        - Account Title
+        - Account Number
+        - Statement Duration
+        - Average Balance
+        - Transactions:
         - Date (DD/MM/YYYY)
         - Particulars
         - Debit
-        - Credit
-        - Balance
+        - Credit- Balance
         Ignore non-transactional text and maintain transaction sequence."""
 
         response = process_chain(question_answer_chain, question, context_document)
@@ -211,6 +243,31 @@ async def extract_salary(file: UploadFile = File(...)):
         salary_data = extract_json_from_response(response)
 
         return JSONResponse(content=salary_data)
+
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/extract-aof")
+async def extract_aof(file: UploadFile = File(...)):
+    try:
+        extracted_text = await process_uploaded_file(file)
+        context_document = create_context_document(extracted_text)
+
+        question = """Parse the provided bank account-opening form (AOF) image and extract the data into a structured JSON object. The form contains typed (computer-printed) field names and user-provided responses, which may be handwritten text or indicated by a ticked checkbox. Follow these guidelines:
+
+Key-Value Pairs: Each key in the JSON object should be the exact typed field name from the form, and the corresponding value should be the user-provided response.
+Handwritten Text: Extract the content accurately. Replace any unclear or illegible characters with '?'.
+Checkboxes: For ticked checkboxes, identify all selected options and return the nearby printed label as the value. If multiple checkboxes are ticked for the same field, return all selected values as a list.
+Preserve Original Wording: Do not infer or assume missing data. Maintain the exact wording and structure of the form.
+Output Format: Return only the JSON object without any additional explanations, metadata, or formatting.
+Input: The form image or relevant data to be processed.
+Output: A structured JSON object representing the extracted data."""
+
+        response = process_chain(aof_answer_chain, question, context_document)
+        aof_data = extract_json_from_response(response)
+
+        return JSONResponse(content=aof_data)
 
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
