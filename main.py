@@ -1,10 +1,9 @@
-from fastapi import FastAPI, File, UploadFile, HTTPException
+from fastapi import FastAPI, File, UploadFile, HTTPException, Depends
 from fastapi.responses import JSONResponse
 import pytesseract
 from PIL import Image
 from langchain.docstore.document import Document
 from langchain_openai import ChatOpenAI
-from langchain_community.chat_models import ChatOllama
 from langchain.prompts import ChatPromptTemplate, MessagesPlaceholder
 from langchain.chains.combine_documents import create_stuff_documents_chain
 import io
@@ -12,17 +11,22 @@ import json
 import re
 import os
 import dotenv
+import pdfplumber
+from pdf2image import convert_from_bytes
 
+# Load environment variables
 dotenv.load_dotenv()
 
+# Initialize FastAPI app
 app = FastAPI()
 
-# Initialize the local LLM
-# local_llm = 'llama3.1:latest'
-# llm = ChatOllama(model=local_llm, temperature=0)
+# Load API Key
+GPT_API_KEY = os.getenv("GPT_API_KEY")
+if not GPT_API_KEY:
+    raise ValueError("Missing GPT API Key in environment variables.")
 
-# Initialize the GPT model
-llm = ChatOpenAI(model_name="gpt-4o-mini", temperature=0, api_key=os.getenv("GPT_API_KEY"))  # Updated initialization
+# Initialize GPT model
+llm = ChatOpenAI(model_name="gpt-4o-mini", temperature=0, api_key=GPT_API_KEY)
 
 # Define the QA prompt templates
 qa_statement_parser_system_prompt = """Objective: Extract structured data from unstructured statements while ensuring accuracy, consistency, and adaptability across different domains.
@@ -91,98 +95,98 @@ qa_salary_prompt = ChatPromptTemplate.from_messages(
     ]
 )
 
+# Create document processing chains
 question_answer_chain = create_stuff_documents_chain(llm, qa_prompt)
 salary_answer_chain = create_stuff_documents_chain(llm, qa_salary_prompt)
 
 
 def extract_text_from_image(image_data: bytes) -> str:
-    """Extract text from an image using Tesseract."""
-    image = Image.open(io.BytesIO(image_data))
-    return pytesseract.image_to_string(image)
+    """Extracts text from an image using Tesseract OCR."""
+    try:
+        image = Image.open(io.BytesIO(image_data)).convert("L")  # Convert to grayscale
+        return pytesseract.image_to_string(image)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Image processing error: {str(e)}")
+
+
+def extract_text_from_pdf(pdf_data: bytes) -> str:
+    """Extracts text from a PDF using pdfplumber, with OCR fallback."""
+    text = ""
+
+    try:
+        with pdfplumber.open(io.BytesIO(pdf_data)) as pdf:
+            for page in pdf.pages:
+                extracted_text = page.extract_text()
+                if extracted_text:
+                    text += extracted_text + "\n"
+
+        # If no text is extracted, fallback to OCR
+        if not text.strip():
+            images = convert_from_bytes(pdf_data)
+            text = "\n".join(pytesseract.image_to_string(image.convert("L")) for image in images)
+
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"PDF processing error: {str(e)}")
+
+    if not text.strip():
+        raise HTTPException(status_code=500, detail="Failed to extract text from PDF.")
+
+    return text.strip()
 
 
 def create_context_document(text: str) -> Document:
-    """Create a Document object from extracted text."""
+    """Creates a Document object from extracted text."""
     return Document(page_content=text)
 
 
-def extract_json_from_response(response: str) -> str:
-    """
-    Extracts JSON data from a response string that may contain additional text or markdown.
-    """
-    # Try to extract JSON within markdown code blocks
-    json_match = re.search(r'```json\n(.*?)\n```', response, re.DOTALL)
-    if json_match:
-        json_data = json_match.group(1).strip()
-    else:
-        # Fallback to detecting JSON without markdown formatting
-        json_match = re.search(r'\{.*\}|\[.*\]', response, re.DOTALL)
-        if json_match:
-            json_data = json_match.group(0).strip()
-        else:
-            return None  # Return None if no JSON is found
-
-    # Attempt to clean and validate JSON format
+def extract_json_from_response(response: str) -> dict:
+    """Extracts and validates JSON data from a response string."""
     try:
-        return json.dumps(json.loads(json_data))  # Ensures valid JSON format
+        json_match = re.search(r'```json\n(.*?)\n```', response, re.DOTALL)
+        json_str = json_match.group(1).strip() if json_match else response.strip()
+
+        # Validate and return JSON
+        return json.loads(json_str)
     except json.JSONDecodeError:
-        return None  # If JSON is invalid, return None
+        raise HTTPException(status_code=500, detail="Invalid JSON format in AI response.")
 
 
 def process_chain(chain, question: str, context_document: Document) -> str:
-    """Process the chain with the given question and context."""
+    """Processes the chain with the given question and context."""
     ai_response = chain.invoke({"input": question, "chat_history": [], "context": [context_document]})
     return ai_response.content if hasattr(ai_response, "content") else str(ai_response)
 
 
-def clean_and_parse_json(json_str: str) -> dict:
-    """Clean and parse JSON string safely."""
-    try:
-        # Remove unnecessary whitespace and control characters
-        json_str = json_str.strip()
+async def process_uploaded_file(file: UploadFile) -> str:
+    """Reads and extracts text from an uploaded file."""
+    file_data = await file.read()
+    file_extension = file.filename.split(".")[-1].lower()
 
-        # Fix common formatting issues (e.g., removing commas in numbers)
-        json_str = re.sub(r'(\d+),(\d+)', r'\1\2', json_str)
-
-        # Convert valid JSON string to a Python dictionary
-        return json.loads(json_str)
-    except json.JSONDecodeError as e:
-        raise HTTPException(status_code=500, detail=f"JSON parsing error: {str(e)}")
+    if file_extension in ["jpg", "jpeg", "png"]:
+        return extract_text_from_image(file_data)
+    elif file_extension == "pdf":
+        return extract_text_from_pdf(file_data)
+    else:
+        raise HTTPException(status_code=400, detail="Unsupported file type. Please upload an image or PDF.")
 
 
 @app.post("/extract-transactions")
 async def extract_transactions(file: UploadFile = File(...)):
     try:
-        # Read the image file and extract text
-        image_data = await file.read()
-        extracted_text = extract_text_from_image(image_data)
-
-        # Create a Document object with the extracted text
+        extracted_text = await process_uploaded_file(file)
         context_document = create_context_document(extracted_text)
 
-        # Define the question
-        question =  """Extract all transactions from this bank statement image and structure them in JSON format with the following fields:
+        question = """Extract all transactions from this bank statement and structure them in JSON format with:
         - Date (DD/MM/YYYY)
         - Particulars
         - Debit
         - Credit
         - Balance
+        Ignore non-transactional text and maintain transaction sequence."""
 
-        Ensure accuracy in numerical values and maintain the correct transaction sequence. Ignore non-transactional text like headers, account details, and system messages.
-
-        Provide the output in a clean and structured format.
-        """
-
-        # Process the chain and extract JSON
         response = process_chain(question_answer_chain, question, context_document)
-        json_str = extract_json_from_response(response)
-        if not json_str:
-            raise HTTPException(status_code=500, detail="Failed to extract JSON from the response.")
+        transactions = extract_json_from_response(response)
 
-        # Clean and parse the JSON data
-        transactions = clean_and_parse_json(json_str)
-
-        # Return the structured JSON response
         return JSONResponse(content={"transactions": transactions})
 
     except Exception as e:
@@ -192,36 +196,20 @@ async def extract_transactions(file: UploadFile = File(...)):
 @app.post("/extract-salary")
 async def extract_salary(file: UploadFile = File(...)):
     try:
-        # Read the image file and extract text
-        image_data = await file.read()
-        extracted_text = extract_text_from_image(image_data)
-
-        # Create a Document object with the extracted text
+        extracted_text = await process_uploaded_file(file)
         context_document = create_context_document(extracted_text)
 
-        # Define the question
-        question = """Extract the following details from this salary slip image and return them in JSON format with the following fields:
+        question = """Extract the following details from this salary slip in JSON format:
         - Name
         - Company Name
         - Designation
         - Employee Since
         - Gross Salary
+        Ignore irrelevant text."""
 
-        Ensure accuracy in numerical values and text fields. Maintain the correct format and ignore non-relevant text like headers, system messages, or unrelated details.
-
-        Provide the output in a clean and structured JSON format.
-        """
-
-        # Process the chain and extract JSON
         response = process_chain(salary_answer_chain, question, context_document)
-        json_str = extract_json_from_response(response)
-        if not json_str:
-            raise HTTPException(status_code=500, detail="Failed to extract JSON from the response.")
+        salary_data = extract_json_from_response(response)
 
-        # Clean and parse the JSON data
-        salary_data = clean_and_parse_json(json_str)
-
-        # Return the structured JSON response
         return JSONResponse(content=salary_data)
 
     except Exception as e:
