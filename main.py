@@ -3,21 +3,29 @@ from fastapi.responses import JSONResponse
 import pytesseract
 from PIL import Image
 from langchain.docstore.document import Document
+from langchain_openai import ChatOpenAI
 from langchain_community.chat_models import ChatOllama
 from langchain.prompts import ChatPromptTemplate, MessagesPlaceholder
 from langchain.chains.combine_documents import create_stuff_documents_chain
 import io
 import json
 import re
+import os
+import dotenv
+
+dotenv.load_dotenv()
 
 app = FastAPI()
 
 # Initialize the local LLM
-local_llm = 'llama3.1:latest'
-llm = ChatOllama(model=local_llm, temperature=0)
+# local_llm = 'llama3.1:latest'
+# llm = ChatOllama(model=local_llm, temperature=0)
+
+# Initialize the GPT model
+llm = ChatOpenAI(model_name="gpt-4o-mini", temperature=0, api_key=os.getenv("GPT_API_KEY"))  # Updated initialization
 
 # Define the QA prompt templates
-qa_statment_parser_system_prompt = """Objective: Extract structured data from unstructured statements while ensuring accuracy, consistency, and adaptability across different domains.
+qa_statement_parser_system_prompt = """Objective: Extract structured data from unstructured statements while ensuring accuracy, consistency, and adaptability across different domains.
 
 Prompt:
 
@@ -42,6 +50,8 @@ Question: {input}
 Context: {context}
 Answer: assistant"""
 
+
+
 qa_salary_system_prompt = """Objective:
 Extract the Gross Salary from unstructured salary slips with precision, consistency, and adaptability, ensuring accurate and structured output.
 
@@ -58,17 +68,16 @@ Resolve multiple candidates:
 If multiple potential values are detected, choose the one clearly labeled as "Gross Salary" following conventional salary slip formatting.
 If ambiguity exists, select the highest clearly defined salary component under "Gross Salary."
 Error Handling:
-If no valid "Gross Salary" field is found, return "error": "N/A" to indicate that the salary amount could not be confidently extracted.
+If no valid "Gross Salary" field is found, return "N/A" to indicate that the salary amount could not be confidently extracted.
 If the document is unclear, flag it for manual review.
 
 Question: {input}
 Context: {context}
 Answer: assistant"""
-
 # Create the question-answer chains
 qa_prompt = ChatPromptTemplate.from_messages(
     [
-        ("system", qa_statment_parser_system_prompt),
+        ("system", qa_statement_parser_system_prompt),
         MessagesPlaceholder("chat_history"),
         ("human", "{input}"),
     ]
@@ -141,7 +150,6 @@ def clean_and_parse_json(json_str: str) -> dict:
         raise HTTPException(status_code=500, detail=f"JSON parsing error: {str(e)}")
 
 
-
 @app.post("/extract-transactions")
 async def extract_transactions(file: UploadFile = File(...)):
     try:
@@ -153,7 +161,7 @@ async def extract_transactions(file: UploadFile = File(...)):
         context_document = create_context_document(extracted_text)
 
         # Define the question
-        question = """Extract all transactions from this bank statement image and structure them in JSON format with the following fields:
+        question =  """Extract all transactions from this bank statement image and structure them in JSON format with the following fields:
         - Date (DD/MM/YYYY)
         - Particulars
         - Debit
@@ -192,12 +200,16 @@ async def extract_salary(file: UploadFile = File(...)):
         context_document = create_context_document(extracted_text)
 
         # Define the question
-        question = """Extract the Gross Salary from this salary slip image and return it in JSON format with the following field:
+        question = """Extract the following details from this salary slip image and return them in JSON format with the following fields:
+        - Name
+        - Company Name
+        - Designation
+        - Employee Since
         - Gross Salary
 
-        Ensure accuracy in numerical values and maintain the correct format. Ignore non-salary related text like headers, employee details, and system messages.
+        Ensure accuracy in numerical values and text fields. Maintain the correct format and ignore non-relevant text like headers, system messages, or unrelated details.
 
-        Provide the output in a clean and structured format.
+        Provide the output in a clean and structured JSON format.
         """
 
         # Process the chain and extract JSON
