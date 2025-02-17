@@ -1,7 +1,8 @@
-from fastapi import FastAPI, File, UploadFile, HTTPException, Depends
+from fastapi import FastAPI, File, UploadFile, HTTPException
 from fastapi.responses import JSONResponse
 import pytesseract
 from PIL import Image
+from fastapi.middleware.cors import CORSMiddleware
 from langchain.docstore.document import Document
 from langchain_openai import ChatOpenAI
 from langchain.prompts import ChatPromptTemplate, MessagesPlaceholder
@@ -19,6 +20,15 @@ dotenv.load_dotenv()
 
 # Initialize FastAPI app
 app = FastAPI()
+
+# Add CORS middleware
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],  # Allows all origins
+    allow_credentials=True,
+    allow_methods=["*"],  # Allows all methods
+    allow_headers=["*"],  # Allows all headers
+)
 
 # Load API Key
 GPT_API_KEY = os.getenv("GPT_API_KEY")
@@ -205,15 +215,16 @@ async def extract_transactions(file: UploadFile = File(...)):
         context_document = create_context_document(extracted_text)
 
         question = """Extract all transactions from this bank statement and structure them in JSON format with:
-        - Account Title
-        - Account Number
-        - Statement Duration
-        - Average Balance
-        - Transactions:
-        - Date (DD/MM/YYYY)
-        - Particulars
-        - Debit
-        - Credit- Balance
+        - account_title
+        - account_number
+        - statement_duration
+        - average_balance
+        - transactions:
+        - date (DD/MM/YYYY)
+        - particulars
+        - debit
+        - credit
+        - balance
         Ignore non-transactional text and maintain transaction sequence."""
 
         response = process_chain(question_answer_chain, question, context_document)
@@ -232,11 +243,11 @@ async def extract_salary(file: UploadFile = File(...)):
         context_document = create_context_document(extracted_text)
 
         question = """Extract the following details from this salary slip in JSON format:
-        - Name
-        - Company Name
-        - Designation
-        - Employee Since
-        - Gross Salary
+        - name
+        - company_Name
+        - designation
+        - employee_since
+        - gross_salary
         Ignore irrelevant text."""
 
         response = process_chain(salary_answer_chain, question, context_document)
